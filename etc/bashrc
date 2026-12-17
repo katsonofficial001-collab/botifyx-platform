@@ -1,0 +1,48 @@
+# Kawaii terminal shell setup (loaded for every session)
+
+export EDITOR=nano
+export PIP_BREAK_SYSTEM_PACKAGES=1
+export HISTSIZE=5000 HISTFILESIZE=10000 HISTCONTROL=ignoreboth
+shopt -s histappend checkwinsize globstar 2>/dev/null
+
+alias ls='ls --color=auto'
+alias ll='ls -lh'
+alias la='ls -A'
+alias grep='grep --color=auto'
+alias cls='clear'
+
+[ -f /usr/share/bash-completion/bash_completion ] && . /usr/share/bash-completion/bash_completion
+
+# Prompt: "~ $" like Termux, in pink and lavender
+PS1='\[\e[38;5;218m\]\w\[\e[0m\] \[\e[38;5;183m\]$\[\e[0m\] '
+
+command_not_found_handle() {
+  printf '\e[38;5;218mbash: %s: command not found\e[0m\n' "$1" >&2
+  printf 'Try: pkg search %s\n' "$1" >&2
+  return 127
+}
+
+# Tokens for git and the agent: put KEY=value lines in ~/.agent_env
+# (for example GITHUB_TOKEN=...). Agent 1 and this terminal both load it.
+[ -f "$HOME/.agent_env" ] && { set -a; . "$HOME/.agent_env"; set +a; }
+if [ -n "$GITHUB_TOKEN" ] || [ -n "$GH_TOKEN" ]; then
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.https://x-access-token:${GITHUB_TOKEN:-$GH_TOKEN}@github.com/.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/"
+fi
+export GIT_TERMINAL_PROMPT=0
+
+# Your own tweaks
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+
+printf '\e[38;5;218m'
+cat <<'BANNER'
+
+ ✿ ♡ welcome to your kawaii terminal ♡ ✿
+            (｡•ᴗ•｡)
+
+ Working with packages:
+  * Search:   pkg search <query>
+  * Install:  pkg install <package>
+  * Upgrade:  pkg upgrade
+
+BANNER
+printf '\e[0m'

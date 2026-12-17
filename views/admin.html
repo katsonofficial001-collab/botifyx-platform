@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>Admin | Botifyx</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=DM+Sans:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="/site.css">
+<style>
+.adm{max-width:860px;margin:0 auto;padding:28px 18px 60px;display:flex;flex-direction:column;gap:18px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px;display:flex;flex-direction:column;gap:12px}
+.panel h2{font-size:22px;margin:0}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}.row>label{flex:1;min-width:220px}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}td button{font:inherit;font-size:13px;margin-right:6px;cursor:pointer;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:8px;padding:4px 9px}
+.ok{color:var(--ok)}.tbl{overflow-x:auto}.top2{display:flex;justify-content:space-between;align-items:center}
+</style></head><body>
+<div class="adm" id="root"></div>
+<script>
+(function(){
+var root=document.getElementById('root');
+function api(u,b){return fetch(u,{method:b?'POST':'GET',headers:b?{'content-type':'application/json'}:{},body:b?JSON.stringify(b):undefined,credentials:'same-origin'}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok)throw new Error(j.error||'Request failed');return j})})}
+function h(tag,attrs,kids){var e=document.createElement(tag);for(var k in (attrs||{})){if(k==='text')e.textContent=attrs[k];else if(k==='on')for(var ev in attrs.on)e.addEventListener(ev,attrs.on[ev]);else e.setAttribute(k,attrs[k])}(kids||[]).forEach(function(c){e.appendChild(c)});return e}
+function msg(p,t,bad){var m=p.querySelector('.msg');if(!m){m=h('p',{class:'msg err'});p.appendChild(m)}m.className='msg '+(bad?'err':'ok');m.textContent=t}
+function loginView(){
+  root.innerHTML='';
+  var p=h('form',{class:'panel',style:'max-width:380px;margin:12vh auto 0'},[h('h2',{text:'Botifyx admin'}),h('label',{text:'Password'},[h('input',{type:'password',name:'p',autocomplete:'current-password',autofocus:''})]),h('button',{class:'btn primary',type:'submit',text:'Log in'})]);
+  p.addEventListener('submit',function(e){e.preventDefault();api('/api/admin/login',{password:p.p.value}).then(load).catch(function(x){msg(p,x.message,true)})});
+  root.appendChild(p);
+}
+function modelSelect(sel,models,current){sel.innerHTML='';if(current&&!models.some(function(m){return m.id===current}))models=[{id:current,label:current}].concat(models);models.forEach(function(m){var o=h('option',{value:m.id,text:m.label===m.id?m.id:m.id+'  ('+m.label+')'});if(m.id===current)o.selected=true;sel.appendChild(o)})}
+function view(s){
+  root.innerHTML='';
+  root.appendChild(h('div',{class:'top2'},[h('h1',{text:'Botifyx admin',style:'margin:0;font-size:32px'}),h('button',{class:'btn',text:'Log out',on:{click:function(){api('/api/admin/logout',{}).then(loginView)}}})]));
+
+  var keys=h('div',{class:'panel'},[h('h2',{text:'API keys'}),h('p',{class:'muted small',text:'Keys are stored encrypted. Leave a field empty to keep the saved key.'})]);
+  var g=h('input',{type:'password',placeholder:s.gemini?'Saved ('+s.gemini+'). Paste a new key to replace':'Gemini API key',autocomplete:'off'});
+  var q=h('input',{type:'password',placeholder:s.groq?'Saved ('+s.groq+'). Paste a new key to replace':'Groq API key',autocomplete:'off'});
+  keys.appendChild(h('div',{class:'row'},[h('label',{text:'Gemini'},[g]),h('label',{text:'Groq'},[q])]));
+  keys.appendChild(h('div',{},[h('button',{class:'btn primary',text:'Save keys',on:{click:function(){api('/api/admin/keys',{gemini:g.value,groq:q.value}).then(function(r){g.value='';q.value='';msg(keys,'Saved.');g.placeholder=r.gemini?'Saved ('+r.gemini+')':'Gemini API key';q.placeholder=r.groq?'Saved ('+r.groq+')':'Groq API key'}).catch(function(e){msg(keys,e.message,true)})}}})]));
+  root.appendChild(keys);
+
+  var mp=h('div',{class:'panel'},[h('h2',{text:'Models'}),h('p',{class:'muted small',text:'Main agent (Agent 1) runs on a Gemini model. The sub-agent runs on a Groq model. Load the lists, pick, save.'})]);
+  var gs=h('select',{}),qs=h('select',{});
+  modelSelect(gs,[],s.main);modelSelect(qs,[],s.sub);
+  mp.appendChild(h('div',{class:'row'},[h('label',{text:'Main agent (Gemini)'},[gs]),h('button',{class:'btn',text:'Load Gemini models',on:{click:function(){api('/api/admin/models',{provider:'gemini'}).then(function(r){modelSelect(gs,r.models,gs.value||s.main);msg(mp,r.models.length+' Gemini models loaded.')}).catch(function(e){msg(mp,e.message,true)})}}})]));
+  mp.appendChild(h('div',{class:'row'},[h('label',{text:'Sub-agent (Groq)'},[qs]),h('button',{class:'btn',text:'Load Groq models',on:{click:function(){api('/api/admin/models',{provider:'groq'}).then(function(r){modelSelect(qs,r.models,qs.value||s.sub);msg(mp,r.models.length+' Groq models loaded.')}).catch(function(e){msg(mp,e.message,true)})}}})]));
+  mp.appendChild(h('div',{},[h('button',{class:'btn primary',text:'Save selection',on:{click:function(){api('/api/admin/select',{main:gs.value,sub:qs.value}).then(function(r){msg(mp,'Botifyx now runs on '+(r.main||'(none)')+' and '+(r.sub||'(none)')+'.')}).catch(function(e){msg(mp,e.message,true)})}}})]));
+  root.appendChild(mp);
+
+  var up=h('div',{class:'panel'},[h('h2',{text:'Users ('+s.users.length+')'})]);
+  var wrap=h('div',{class:'tbl'});var t=h('table');t.appendChild(h('tr',{},['Email','Chats','Auto-run','Joined','Actions'].map(function(x){return h('th',{text:x})})));
+  s.users.forEach(function(u){var tr=h('tr');tr.appendChild(h('td',{text:u.email+(u.disabled?' (disabled)':'')}));tr.appendChild(h('td',{text:String(u.chats)}));tr.appendChild(h('td',{text:u.yolo?'on':'off'}));tr.appendChild(h('td',{text:new Date(u.created).toLocaleDateString()}));
+    var a=h('td');a.appendChild(h('button',{text:u.disabled?'Enable':'Disable',on:{click:function(){api('/api/admin/users/'+u.id,{disabled:!u.disabled}).then(load)}}}));
+    a.appendChild(h('button',{text:'Reset password',on:{click:function(){var p=prompt('New password for '+u.email+' (8+ characters)');if(p)api('/api/admin/users/'+u.id,{password:p}).then(function(){alert('Password changed.')}).catch(function(e){alert(e.message)})}}}));tr.appendChild(a);t.appendChild(tr)});
+  wrap.appendChild(t);up.appendChild(wrap);root.appendChild(up);
+
+  var pw=h('form',{class:'panel'},[h('h2',{text:'Change admin password'}),h('div',{class:'row'},[h('label',{text:'Current'},[h('input',{type:'password',name:'c',autocomplete:'current-password'})]),h('label',{text:'New'},[h('input',{type:'password',name:'n',autocomplete:'new-password'})])]),h('div',{},[h('button',{class:'btn',type:'submit',text:'Change password'})])]);
+  pw.addEventListener('submit',function(e){e.preventDefault();api('/api/admin/password',{current:pw.c.value,next:pw.n.value}).then(function(){pw.reset();msg(pw,'Password changed.')}).catch(function(x){msg(pw,x.message,true)})});
+  root.appendChild(pw);
+}
+function load(){api('/api/admin/state').then(function(s){s.authed?view(s):loginView()}).catch(loginView)}
+load();
+})();
+</script></body></html>
