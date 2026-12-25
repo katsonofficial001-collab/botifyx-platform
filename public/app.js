@@ -67,7 +67,7 @@
           e.stopPropagation();
           if (!confirm('Delete this chat?')) return;
           api('/api/conversations/' + c.id, { method: 'DELETE' }).then(function () {
-            if (convId === c.id) { convId = null; showEmpty(); stopStream(); }
+            if (convId === c.id) { convId = null; detach(); showEmpty(); }
             loadConvs();
           }).catch(function (err) { toast(err.message); });
         };
@@ -77,8 +77,10 @@
   }
 
   function loadConv(id) {
-    stopStream();
+    detach();
+    var mine = gen;
     api('/api/conversations/' + id).then(function (c) {
+      if (mine !== gen) return;
       convId = c.id;
       hideEmpty();
       msgs.innerHTML = '';
@@ -87,13 +89,14 @@
         if (m.role === 'user') addUser(m.text, m.blocks || []);
         else addAssistantStatic(m.text, m.blocks || []);
       });
+      if (c.activeRunId) { beginLive(); listen(c.activeRunId); }
       stick = true; scroll(true);
       loadConvs();
     }).catch(function (e) { toast(e.message); });
   }
 
   function newChat() {
-    stopStream();
+    detach();
     convId = null;
     showEmpty();
     loadConvs();
@@ -104,52 +107,84 @@
   // ---------- message rendering ----------
   function addUser(text, attachments) {
     hideEmpty();
-    var row = el('div', 'msg user');
-    var bubble = el('div', 'bubble');
+    var row = el('div', 'msg user'), bubble = el('div', 'bubble');
     if (text) bubble.textContent = text;
     if (attachments && attachments.length) {
       var box = el('div', 'atts');
       attachments.forEach(function (a) { box.appendChild(tile(a)); });
       bubble.appendChild(box);
     }
-    row.appendChild(bubble);
-    msgs.appendChild(row);
-    scroll();
+    row.appendChild(bubble); msgs.appendChild(row); scroll();
+  }
+
+  function mdNode(text) {
+    var md = el('div', 'md');
+    md.innerHTML = renderMd(text);
+    addCopy(md);
+    return md;
+  }
+  function copyBtn(get) {
+    var b = el('button', 'copy', 'Copy'); b.type = 'button';
+    b.onclick = function (e) {
+      e.stopPropagation();
+      navigator.clipboard.writeText(get()).then(function () { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500); }, function () { toast('Could not copy'); });
+    };
+    return b;
+  }
+  function addCopy(root) {
+    Array.prototype.forEach.call(root.querySelectorAll('pre'), function (pre) {
+      var code = pre.textContent, wrap = el('div', 'codewrap');
+      pre.parentNode.insertBefore(wrap, pre); wrap.appendChild(pre);
+      wrap.appendChild(copyBtn(function () { return code; }));
+    });
+  }
+
+  function makeStep(data) {
+    var node = el('div', 'item step'), head = el('button', 'step-head'); head.type = 'button';
+    var title = el('code', 'step-title'), meta = el('span', 'step-meta'), chev = el('span', 'chev');
+    head.appendChild(title); head.appendChild(meta); head.appendChild(chev);
+    var body = el('div', 'step-body'), cmdBox = el('div', 'codewrap'), cmd = el('pre', 'step-cmd'), out = el('pre', 'step-out');
+    var st = { node: node, data: data, touched: false };
+    cmdBox.appendChild(cmd); cmdBox.appendChild(copyBtn(function () { return cmd.textContent; }));
+    body.appendChild(cmdBox); body.appendChild(out);
+    node.appendChild(head); node.appendChild(body);
+    head.onclick = function () { st.touched = true; setOpen(st, !node.classList.contains('open')); };
+    st.head = head; st.title = title; st.meta = meta; st.cmd = cmd; st.out = out;
+    refreshStep(st);
+    return st;
+  }
+  function setOpen(st, open) { st.node.classList.toggle('open', open); st.head.setAttribute('aria-expanded', open); }
+  function refreshStep(st) {
+    var d = st.data, run = d.status === 'running';
+    var code = d.exitCode != null ? d.exitCode : d.exit_code;
+    var bad = d.ok === false || (code != null && code !== 0);
+    st.node.classList.toggle('running', run);
+    st.node.classList.toggle('err', bad);
+    st.node.classList.toggle('ok', !run && !bad && d.status !== 'stopped');
+    var cmd = d.command || d.code || d.name || 'Command';
+    st.title.textContent = cmd.split('\n')[0];
+    st.cmd.textContent = cmd;
+    st.meta.textContent = run ? 'Running' : d.status === 'stopped' ? 'Stopped' : bad && code != null ? 'Failed, exit ' + code : bad ? 'Failed' : 'Done';
+    st.out.hidden = !d.output;
+    if (st.out.textContent !== (d.output || '')) { st.out.textContent = d.output || ''; st.out.scrollTop = st.out.scrollHeight; }
+    if (!st.touched) setOpen(st, run || bad);
+  }
+
+  function makeBlock(b) {
+    if (b.type === 'text') { var t = mdNode(b.text); t.classList.add('item', 'say'); return t; }
+    if (b.type === 'command' || b.type === 'tool') return makeStep(b).node;
+    if (b.type === 'note') return el('div', 'item note', b.label || 'Working');
+    if (b.type === 'file' || b.type === 'download') { var w = el('div', 'item file'); w.appendChild(makeFileCard(b)); return w; }
+    if (b.type === 'error') return el('div', 'item err-card', b.message || 'Error');
+    return null;
   }
 
   function addAssistantStatic(text, blocks) {
     var row = el('div', 'msg assistant');
-    if (text) {
-      var md = el('div', 'md');
-      md.innerHTML = renderMd(text);
-      row.appendChild(md);
-    }
-    (blocks || []).forEach(function (b) {
-      if (b.type === 'command' || b.type === 'tool') row.appendChild(makeStep(b, true));
-      else if (b.type === 'file' || b.type === 'download') row.appendChild(makeFileCard(b));
-      else if (b.type === 'error') { var e = el('div', 'err-card', b.message || 'Error'); row.appendChild(e); }
-      else if (b.type === 'text' && b.text) {
-        var md2 = el('div', 'md'); md2.innerHTML = renderMd(b.text); row.appendChild(md2);
-      }
-    });
+    // chats saved before the ordered timeline kept text apart from the steps
+    if (text && !blocks.some(function (b) { return b.type === 'text'; })) blocks = [{ type: 'text', text: text }].concat(blocks);
+    blocks.forEach(function (b) { var n = makeBlock(b); if (n) row.appendChild(n); });
     msgs.appendChild(row);
-  }
-
-  function makeStep(b, closed) {
-    var step = el('div', 'step' + (b.ok === false ? ' err' : b.ok ? ' ok' : ''));
-    if (!closed && b.running) step.classList.add('running', 'open');
-    var head = el('div', 'step-head');
-    var badge = el('span', 'step-badge', b.ok === false ? '!' : b.ok ? '✓' : '›');
-    var title = el('span', 'step-title', b.title || b.command || b.name || 'Command');
-    var meta = el('span', 'step-meta', b.exit_code != null ? 'exit ' + b.exit_code : (b.running ? 'running' : ''));
-    head.appendChild(badge); head.appendChild(title); head.appendChild(meta);
-    head.onclick = function () { step.classList.toggle('open'); };
-    step.appendChild(head);
-    var body = el('div', 'step-body');
-    if (b.command || b.code) body.appendChild(el('pre', 'step-cmd', b.command || b.code));
-    if (b.output) body.appendChild(el('pre', 'step-out', b.output));
-    step.appendChild(body);
-    return step;
   }
 
   function makeFileCard(b) {
@@ -166,163 +201,136 @@
   }
 
   // ---------- live run ----------
+  var textSeg = null, frame = 0, ticker = 0, stopWanted = false, gen = 0;
+  var calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
   function beginLive() {
     hideEmpty();
-    liveRoot = el('div', 'msg assistant');
-    statusEl = el('div', 'status-bar');
-    statusEl.appendChild(el('span', 'pulse'));
-    statusEl.appendChild(el('span', '', 'Working in Google sandbox…'));
+    liveRoot = el('div', 'msg assistant live');
+    statusEl = el('div', 'status'); statusEl.setAttribute('role', 'status');
+    var label = el('span', 'label', 'Working'), time = el('span', 'time', '0s'), start = Date.now();
+    statusEl.appendChild(label); statusEl.appendChild(time);
     liveRoot.appendChild(statusEl);
-    liveMd = el('div', 'md caret');
-    liveRoot.appendChild(liveMd);
     msgs.appendChild(liveRoot);
-    stepEls = {};
+    ticker = setInterval(function () { var s = Math.floor((Date.now() - start) / 1000); time.textContent = s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }, 1000);
+    stepEls = {}; textSeg = null; stopWanted = false;
+    running = true; updateSendIcon();
     stick = true; scroll(true);
   }
+  function setStatus(text) { if (statusEl) statusEl.querySelector('.label').textContent = text || 'Working'; }
+  function append(node) { liveRoot.insertBefore(node, statusEl); }
 
-  function setStatus(text) {
-    if (!statusEl) return;
-    var span = statusEl.querySelector('span:last-child');
-    if (span) span.textContent = text || 'Working…';
+  function paint(seg) {
+    seg.node.innerHTML = renderMd(seg.raw.slice(0, seg.shown));
+    addCopy(seg.node);
+  }
+  // reveal text a little per frame so bursts from the network read as a steady flow
+  function tick() {
+    frame = 0;
+    var seg = textSeg;
+    if (!seg || seg.shown >= seg.raw.length) return;
+    seg.shown = calm ? seg.raw.length : Math.min(seg.raw.length, seg.shown + Math.max(3, Math.ceil((seg.raw.length - seg.shown) / 10)));
+    paint(seg); scroll();
+    if (seg.shown < seg.raw.length) frame = requestAnimationFrame(tick);
+  }
+  function closeText() {
+    if (!textSeg) return;
+    textSeg.shown = textSeg.raw.length; paint(textSeg);
+    textSeg.node.classList.remove('typing');
+    textSeg = null;
   }
 
   function endLive() {
-    if (statusEl) statusEl.classList.add('done');
-    if (liveMd) liveMd.classList.remove('caret');
+    if (!liveRoot) return;
+    closeText();
+    Object.keys(stepEls).forEach(function (k) { var st = stepEls[k]; if (st.data.status === 'running') { st.data.status = 'stopped'; refreshStep(st); } });
+    clearInterval(ticker);
+    if (statusEl) statusEl.remove();
+    liveRoot.classList.remove('live');
+    liveRoot = statusEl = null;
     running = false; runId = null;
-    sendBtn.disabled = false;
     updateSendIcon();
   }
 
-  function ensureStep(id, info) {
-    if (stepEls[id]) return stepEls[id];
-    var b = {
-      id: id,
-      title: info.title || info.command || info.name || 'Step',
-      command: info.command || info.code || '',
-      output: info.output || '',
-      running: true
-    };
-    var node = makeStep(b, false);
-    stepEls[id] = { node: node, data: b };
-    // Insert before the trailing text if needed — append to live root
-    liveRoot.appendChild(node);
-    scroll();
-    return stepEls[id];
-  }
-
   function onEvent(ev) {
-    if (!ev || !ev.type) return;
+    if (!ev || !ev.type || !liveRoot) return;
     if (ev.type === 'status') setStatus(ev.text);
     else if (ev.type === 'text') {
-      if (!liveMd) return;
-      var cur = liveMd.getAttribute('data-raw') || '';
-      cur += (ev.delta || '');
-      liveMd.setAttribute('data-raw', cur);
-      liveMd.innerHTML = renderMd(cur);
-      scroll();
+      if (!textSeg) {
+        textSeg = { node: el('div', 'item say md typing'), raw: '', shown: 0 };
+        append(textSeg.node); setStatus('Writing');
+      }
+      textSeg.raw += ev.delta || '';
+      if (!frame) frame = requestAnimationFrame(tick);
     } else if (ev.type === 'block') {
       var b = ev.block || {};
-      if (b.type === 'command' || b.type === 'tool') {
-        var s = ensureStep(b.id || ('x' + Math.random()), b);
-        s.data = Object.assign(s.data, b, { running: true });
-        refreshStep(s);
-      } else if (b.type === 'note') {
-        setStatus(b.label || 'Working…');
-      } else if (b.type === 'file' || b.type === 'download') {
-        liveRoot.appendChild(makeFileCard(b));
-        scroll();
-      } else if (b.type === 'error') {
-        liveRoot.appendChild(el('div', 'err-card', b.message || 'Error'));
-        scroll();
-      }
+      closeText();
+      if (b.type === 'command' || b.type === 'tool') { var s = makeStep(b); stepEls[b.id] = s; append(s.node); setStatus('Running a command'); }
+      else { var n = makeBlock(b); if (n) append(n); if (b.type === 'note') setStatus(b.label); }
+      scroll();
     } else if (ev.type === 'block_patch' || ev.type === 'output' || ev.type === 'block_end') {
       var st = stepEls[ev.id];
       if (!st) return;
       if (ev.type === 'output') st.data.output = (st.data.output || '') + (ev.chunk || '');
       if (ev.patch) Object.assign(st.data, ev.patch);
-      if (ev.type === 'block_end' || (ev.type === 'block_patch' && ev.patch && ev.patch.status === 'done')) {
-        st.data.running = false;
-        if (ev.patch && ev.patch.ok != null) st.data.ok = ev.patch.ok;
-        else if (st.data.exit_code != null) st.data.ok = st.data.exit_code === 0;
-        else st.data.ok = true;
-      }
+      if (ev.type === 'block_end' && st.data.status === 'running') st.data.status = 'done';
       refreshStep(st);
+      if (st.data.status !== 'running') setStatus('Working');
       scroll();
     } else if (ev.type === 'error') {
-      liveRoot.appendChild(el('div', 'err-card', ev.message || 'Error'));
-      scroll();
-    } else if (ev.type === 'stopped') {
-      setStatus('Stopped');
+      closeText(); append(el('div', 'item err-card', ev.message || 'Error')); scroll();
     } else if (ev.type === 'done') {
-      endLive();
-      loadConvs();
+      endLive(); scroll(); loadConvs();
+      if (es) { es.close(); es = null; }
     }
   }
 
-  function refreshStep(st) {
-    var d = st.data, node = st.node;
-    node.className = 'step' + (d.running ? ' running open' : '') + (d.ok === false ? ' err' : d.ok ? ' ok' : '');
-    node.querySelector('.step-badge').textContent = d.ok === false ? '!' : d.ok ? '✓' : (d.running ? '…' : '›');
-    node.querySelector('.step-title').textContent = d.title || d.command || d.name || 'Step';
-    node.querySelector('.step-meta').textContent = d.exit_code != null ? 'exit ' + d.exit_code : (d.running ? 'running' : '');
-    var body = node.querySelector('.step-body');
-    body.innerHTML = '';
-    if (d.command || d.code) body.appendChild(el('pre', 'step-cmd', d.command || d.code));
-    if (d.output) body.appendChild(el('pre', 'step-out', d.output));
+  // leave the view without stopping the agent
+  function detach() {
+    gen++;
+    if (es) { es.close(); es = null; }
+    endLive();
   }
-
-  function stopStream() {
-    if (es) { try { es.close(); } catch (_) {} es = null; }
-    if (runId && running) {
-      api('/api/runs/' + runId + '/stop', { method: 'POST', body: {} }).catch(function () {});
-    }
-    running = false; runId = null;
-    sendBtn.disabled = false;
-    updateSendIcon();
-    if (liveMd) liveMd.classList.remove('caret');
+  function stopRun() {
+    stopWanted = true; setStatus('Stopping');
+    if (runId) api('/api/runs/' + runId + '/stop', { method: 'POST', body: {} }).catch(function (e) { toast(e.message); });
   }
 
   function listen(id) {
-    if (es) { try { es.close(); } catch (_) {} }
+    if (es) es.close();
+    runId = id;
     es = new EventSource('/api/runs/' + id + '/events');
-    es.onmessage = function (e) {
-      try { onEvent(JSON.parse(e.data)); } catch (_) {}
-    };
+    es.onmessage = function (e) { try { onEvent(JSON.parse(e.data)); } catch (err) { console.error(err); } };
     es.onerror = function () {
-      // EventSource retries; if run is done the server closes
-      if (!running) { try { es.close(); } catch (_) {} }
+      if (es && es.readyState === 2) { endLive(); toast('Lost the live connection. Reopen the chat to see the result.'); }
     };
   }
 
+  var SEND = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
   function updateSendIcon() {
-    sendBtn.innerHTML = running ? '■' : '↑';
+    sendBtn.innerHTML = running ? '<span class="stop"></span>' : SEND;
     sendBtn.setAttribute('aria-label', running ? 'Stop' : 'Send');
   }
 
   function send() {
-    if (running) { stopStream(); return; }
     var text = input.value.trim();
-    if (!text && !atts.length) return;
+    if (running || (!text && !atts.length)) return;
     if (uploading) return toast('Wait for uploads to finish');
-    sendBtn.disabled = true;
     var payload = { message: text, conversationId: convId, attachments: atts.slice() };
     addUser(text, atts.slice());
-    input.value = '';
-    autoSize();
-    atts = [];
-    renderAtts();
+    input.value = ''; autoSize(); atts = []; renderAtts();
     beginLive();
-    running = true;
-    updateSendIcon();
+    var mine = gen;
     api('/api/chat', { method: 'POST', body: payload }).then(function (r) {
-      convId = r.conversationId;
-      runId = r.runId;
-      $('#title').textContent = r.title || 'Chat';
       loadConvs();
+      if (mine !== gen) return;
+      convId = r.conversationId;
+      $('#title').textContent = r.title || 'Chat';
       listen(r.runId);
+      if (stopWanted) stopRun();
     }).catch(function (e) {
-      liveRoot.appendChild(el('div', 'err-card', e.message));
+      if (mine !== gen) return toast(e.message);
+      append(el('div', 'item err-card', e.message));
       endLive();
     });
   }
@@ -340,9 +348,9 @@
   function uploadFiles(files) {
     Array.prototype.forEach.call(files, function (f) {
       uploading++;
-      var fd = new FormData(); fd.append('file', f);
+      var fd = new FormData(); fd.append('files', f);
       api('/api/files/upload', { method: 'POST', body: fd }).then(function (r) {
-        atts.push({ name: r.name || f.name, path: r.path, size: r.size || f.size });
+        (r.files || []).forEach(function (u) { atts.push({ name: u.name, path: u.path, size: u.size }); });
         renderAtts();
       }).catch(function (e) { toast(e.message); }).then(function () { uploading--; });
     });
@@ -375,7 +383,8 @@
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
-  sendBtn.onclick = send;
+  sendBtn.onclick = function () { if (running) stopRun(); else send(); };
+  updateSendIcon();
 
   Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (c) {
     c.onclick = function () { input.value = c.textContent; autoSize(); input.focus(); };
@@ -397,7 +406,7 @@
     body.appendChild(el('p', 'muted', 'Sandbox files live in Google\'s environment. Local uploads appear here and are synced when you chat.'));
     api('/api/files?path=').then(function (r) {
       var list = el('div');
-      (r.entries || r || []).forEach(function (f) {
+      (r.items || []).forEach(function (f) {
         var row = el('div', 'setrow');
         row.appendChild(el('b', '', f.name + (f.type === 'dir' ? '/' : '')));
         if (f.type !== 'dir') {
@@ -419,7 +428,7 @@
       var trow = el('div', 'setrow'), tl = el('div');
       tl.appendChild(el('b', '', 'Theme'));
       tl.appendChild(el('p', '', 'Choose light or dark.'));
-      var seg = el('div', 'seg'), curT = me.theme || 'light';
+      var seg = el('div', 'seg'), curT = document.documentElement.dataset.theme;
       ['dark', 'light'].forEach(function (t) {
         var b = el('button', curT === t ? 'on' : '', t === 'dark' ? 'Dark' : 'Light'); b.type = 'button';
         b.onclick = function () {

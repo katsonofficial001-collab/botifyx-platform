@@ -24,7 +24,8 @@ function mount(app) {
       try { blocks = JSON.parse(m.blocks || '[]'); } catch (_) {}
       return { role: m.role, text: m.text || '', blocks, created: m.created };
     });
-    res.json({ id: c.id, title: c.title, messages });
+    const run = userRuns.get(req.user.id);
+    res.json({ id: c.id, title: c.title, messages, activeRunId: run && run.convId === c.id ? run.id : null });
   });
 
   app.delete('/api/conversations/:id', requireUser, (req, res) => {

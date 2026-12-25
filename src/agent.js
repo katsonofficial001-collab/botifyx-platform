@@ -35,7 +35,7 @@ class Run {
     this.emit({ type: 'block_patch', id, patch });
   }
   status(text) { this.emit({ type: 'status', text }); }
-  addBlock(b) { this.blocks.push(b); this.emit({ type: 'block', block: b }); }
+  addBlock(b) { this.blocks.push(b); this.emit({ type: 'block', block: { ...b } }); }
   find(id) { return this.blocks.find((b) => b.id === id); }
   output(id, chunk) {
     const b = this.find(id);
@@ -112,7 +112,8 @@ function finalizeRun(run) {
         .filter((b) => b.type === 'text')
         .map((b) => b.text)
         .join('');
-      const blocks = run.blocks.filter((b) => b.type !== 'text');
+      // keep text in place between the steps so reloads match the live view
+      const blocks = run.blocks.map((b) => (b.status === 'running' ? { ...b, status: 'stopped' } : b));
       db.prepare('INSERT INTO messages(conv_id,role,text,blocks,created) VALUES(?,?,?,?,?)')
         .run(run.convId, 'assistant', text, JSON.stringify(blocks), now());
       db.prepare('UPDATE conversations SET updated=? WHERE id=?').run(now(), run.convId);
