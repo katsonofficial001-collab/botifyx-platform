@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><script>try{document.documentElement.dataset.theme=localStorage.getItem("bx.theme")||"light"}catch(e){}</script>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Botifyx</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="/site.css"><link rel="stylesheet" href="/app.css">
+</head><body class="appbody">
+<div id="shell">
+  <aside id="side" aria-label="Conversations">
+    <div class="side-top"><a class="brand" href="/app"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="M9 10.5l7 5.5-7 5.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 22h6" stroke="#8ef0d4" stroke-width="3" stroke-linecap="round"/></svg><span>Botifyx</span></a></div>
+    <button class="btn primary" id="new">New chat</button>
+    <div id="convs"></div>
+    <div class="side-bot">
+      <button class="sidebtn" id="open-files">Files</button>
+      <a class="sidebtn" href="/terminal">Terminal</a>
+      <button class="sidebtn" id="open-settings">Settings</button>
+    </div>
+  </aside>
+  <div id="scrim"></div>
+  <main id="main">
+    <header id="head"><button class="icon" id="menu" aria-label="Open menu">&#9776;</button><span id="title">New chat</span></header>
+    <div id="chat"><div id="col">
+      <div id="empty"><h1>What should we build?</h1><p class="muted">Powered by Google Antigravity — runs real commands in a secure cloud sandbox.</p>
+        <div class="chips"><button class="chip">Build a to-do list web app and zip it for me</button><button class="chip">Write a Python script that renames files by date</button><button class="chip">Clone a public GitHub repo and explain how it works</button></div></div>
+      <div id="messages"></div>
+    </div></div>
+    <button id="down" aria-label="Scroll to latest" hidden>&#8595;</button>
+    <div id="composer-wrap"><div id="composer">
+      <div id="atts"></div>
+      <textarea id="input" rows="1" placeholder="Message Botifyx" aria-label="Message"></textarea>
+      <div class="crow">
+        <div class="plus-wrap"><button class="icon round" id="plus" aria-label="Attach" aria-haspopup="true">+</button>
+          <div id="plus-menu" hidden><button data-pick="file">Files</button><button data-pick="photo">Photos</button><button data-pick="camera">Camera</button></div></div>
+        <button class="icon round send" id="send" aria-label="Send">&#8593;</button>
+      </div>
+    </div></div>
+  </main>
+</div>
+<input type="file" id="in-file" multiple hidden><input type="file" id="in-photo" accept="image/*" multiple hidden><input type="file" id="in-camera" accept="image/*" capture="environment" hidden>
+<div id="modal" hidden><div class="sheet" role="dialog" aria-modal="true"><div class="sheet-head"><b id="sheet-title"></b><button class="icon" id="sheet-x" aria-label="Close">&times;</button></div><div id="sheet-body"></div></div></div>
+<div id="toast" role="status" hidden></div>
+<script src="/vendor/marked.js"></script><script src="/vendor/purify.js"></script><script src="/app.js"></script>
+</body></html>

@@ -1,0 +1,495 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { db, now, getSetting, getSecretSetting } = require('./db');
+const { userPaths, resolveInside, listDir, zipTo } = require('./files');
+const { runCommand, clip } = require('./exec');
+
+const MAIN_STEPS = 30;
+const SUB_STEPS = 14;
+const IMAGE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+
+const abortErr = () => { const e = new Error('aborted'); e.name = 'AbortError'; return e; };
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  const t = setTimeout(res, ms);
+  if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(abortErr()); }, { once: true });
+});
+async function withRetry(fn, signal, onWait) {
+  let last;
+  for (let i = 0; i < 6; i++) {
+    try { return await fn(); } catch (e) {
+      if (e.name === 'AbortError' || (signal && signal.aborted)) throw e;
+      last = e;
+      const rate = e.status === 429;
+      if (!(rate || e.status >= 500) || i === (rate ? 5 : 2)) break;
+      let wait = 1200 * Math.pow(2, i);
+      const m = /(?:retry|try again)[^0-9]{0,20}([\d.]+)\s*(ms|s)/i.exec(String(e.message));
+      if (m) wait = (m[2].toLowerCase() === 'ms' ? Number(m[1]) : Number(m[1]) * 1000) + 600;
+      wait = Math.min(Math.max(wait, 800), 45000);
+      if (onWait) onWait(Math.ceil(wait / 1000));
+      await sleep(wait, signal);
+    }
+  }
+  if (last && last.status === 429) last.message = 'The model provider is rate limiting requests right now. Wait a minute and say "continue".';
+  throw last;
+}
+function apiMsg(text) { try { const j = JSON.parse(text); return (j.error && (j.error.message || j.error)) || j.message || ''; } catch (_) { return String(text).slice(0, 200); } }
+const num = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
+
+// ---------- providers ----------
+async function geminiStream({ key, model, system, contents, tools, signal, onText }) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+    method: 'POST', signal,
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: tools }] })
+  });
+  if (!res.ok) { const e = new Error(apiMsg(await res.text().catch(() => '')) || 'Gemini error ' + res.status); e.status = res.status; throw e; }
+  const parts = []; let finish = null, buf = '';
+  const reader = res.body.getReader(); const dec = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const j = line.slice(5).trim();
+      if (!j || j === '[DONE]') continue;
+      let o; try { o = JSON.parse(j); } catch (_) { continue; }
+      if (o.error) throw new Error(o.error.message || 'Gemini error');
+      const c = o.candidates && o.candidates[0];
+      if (!c) { if (o.promptFeedback && o.promptFeedback.blockReason) finish = 'BLOCKED'; continue; }
+      if (c.content && c.content.parts) for (const p of c.content.parts) { parts.push(p); if (typeof p.text === 'string' && p.text && !p.thought) onText(p.text); }
+      if (c.finishReason) finish = c.finishReason;
+    }
+  }
+  return { parts, finish };
+}
+
+async function geminiOnce({ key, model, system, prompt, signal }) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST', signal,
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: prompt }] }] })
+  });
+  if (!res.ok) { const e = new Error(apiMsg(await res.text().catch(() => '')) || 'Gemini error ' + res.status); e.status = res.status; throw e; }
+  const j = await res.json();
+  const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+  return parts.map((p) => p.text || '').join('');
+}
+
+async function groqChat({ key, model, messages, tools, signal }) {
+  const body = { model, messages, temperature: 0.2, max_tokens: 2048 };
+  if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body: JSON.stringify(body)
+  });
+  if (!res.ok) { const e = new Error(apiMsg(await res.text().catch(() => '')) || 'Groq error ' + res.status); e.status = res.status; throw e; }
+  const j = await res.json();
+  return j.choices[0].message;
+}
+
+async function groqStream({ key, model, messages, tools, signal, onText }) {
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+    body: JSON.stringify({ model, messages, tools, tool_choice: 'auto', temperature: 0.3, max_tokens: 4096, stream: true })
+  });
+  if (!res.ok) { const e = new Error(apiMsg(await res.text().catch(() => '')) || 'Groq error ' + res.status); e.status = res.status; throw e; }
+  let content = '', buf = ''; const calls = [];
+  const reader = res.body.getReader(); const dec = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const j = line.slice(5).trim(); if (!j || j === '[DONE]') continue;
+      let o; try { o = JSON.parse(j); } catch (_) { continue; }
+      if (o.error) throw new Error(o.error.message || 'Groq error');
+      const d = o.choices && o.choices[0] && o.choices[0].delta; if (!d) continue;
+      if (d.content) { content += d.content; onText(d.content); }
+      for (const tc of d.tool_calls || []) {
+        const k = tc.index || 0; const c = calls[k] || (calls[k] = { id: '', type: 'function', function: { name: '', arguments: '' } });
+        if (tc.id) c.id = tc.id;
+        if (tc.function) { if (tc.function.name) c.function.name += tc.function.name; if (tc.function.arguments) c.function.arguments += tc.function.arguments; }
+      }
+    }
+  }
+  const out = calls.filter(Boolean); out.forEach((c, i) => { if (!c.id) c.id = 'call_' + i + '_' + Date.now(); });
+  return { content, calls: out };
+}
+
+// ---------- tool schemas ----------
+const S = (props, required) => ({ type: 'object', properties: props, required: required || [] });
+const str = (d) => ({ type: 'string', description: d });
+const MAIN_TOOLS = [
+  { name: 'await_confirmation', description: 'Call this right after you wrote your plan in the chat, before any code work. It pauses so the user can reply start or ask for changes. After calling it, stop.', parameters: S({}) },
+  { name: 'run_command', description: 'Run a bash command in the user workspace. No stdin, so never run interactive programs. Returns exit code and output.', parameters: S({ command: str('The bash command'), timeout_seconds: { type: 'integer', description: 'Default 120, max 600' } }, ['command']) },
+  { name: 'read_file', description: 'Read a text file in the workspace. Returns up to 60000 characters from offset; use offset to continue.', parameters: S({ path: str('Path relative to the workspace'), offset: { type: 'integer', description: 'Character offset, default 0' } }, ['path']) },
+  { name: 'write_file', description: 'Create or overwrite a text file in the workspace. Parent folders are created.', parameters: S({ path: str('Path relative to the workspace'), content: str('Full file content') }, ['path', 'content']) },
+  { name: 'list_dir', description: 'List a folder in the workspace.', parameters: S({ path: str('Folder path, empty for the workspace root') }) },
+  { name: 'send_file', description: 'Send files to the user as a download card. Give one file path to send it as is, or several paths (or a folder) to bundle them into a zip.', parameters: S({ paths: { type: 'array', items: { type: 'string' }, description: 'Workspace paths' }, zip_name: str('Optional zip name without extension') }, ['paths']) },
+  { name: 'delegate_task', description: 'Give a task to your sub-agent. It has the same workspace and can run commands but cannot see this conversation, so describe the task completely. Use it to verify finished work, or set background=true to run a side task while you keep working.', parameters: S({ task: str('Complete instructions, including what to report back'), background: { type: 'boolean', description: 'true = return a task_id immediately' } }, ['task']) },
+  { name: 'collect_report', description: 'Wait for a background sub-agent task and return its report.', parameters: S({ task_id: str('The task_id from delegate_task') }, ['task_id']) }
+];
+const toOAI = (t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } });
+const SUB_DECLS = MAIN_TOOLS.filter((t) => ['run_command', 'read_file', 'write_file', 'list_dir'].includes(t.name));
+const SUB_TOOLS = SUB_DECLS.map(toOAI);
+const OAI_MAIN_TOOLS = MAIN_TOOLS.map(toOAI);
+
+const MAIN_SYSTEM = () => `You are Agent 1, the coding agent in Botifyx. You work in the user's private Linux workspace (Debian, root, bash). Today is ${new Date().toDateString()}.
+
+How you work:
+- Think before you act. Understand the request, look at the workspace and any uploaded files first (reading and analysing never needs permission), then decide on an approach.
+- For code tasks (building or changing code, installing software, running project commands), explain your approach as a short, natural plan in the chat: what you will build, the key decisions, your assumptions, and anything you need to know. Then call await_confirmation and stop until the user says start. If they want changes, revise the plan. Follow-ups within an approved plan need no new plan. Questions and file analysis need no plan at all.
+- Talk like a thoughtful senior engineer: natural sentences that say what you are about to do and why, what you found and what it means. Do not pad, but do not be clipped or robotic either.
+- Run commands deliberately. Combine independent steps into one command; run dependent steps one at a time so you can read the result and adapt. Read output properly, diagnose failures from the actual error and fix the cause instead of retrying blindly. Commands have no stdin and time out, so use non-interactive flags and never leave servers in the foreground. Install software with pkg install <name>, pip or npm.
+- Verify your work: run and test what you build. For non-trivial work give your sub-agent a precise verification task with delegate_task; use background=true for independent side jobs, then collect_report. Judge its report yourself.
+- If you are still stuck after reasonable attempts, stop, explain what you tried and what you think is wrong, and ask.
+- Finish with a clear summary: what you built or found, where it is, how to run or use it, and sensible next steps. Use send_file when the user wants files; it zips folders and multiple paths. Uploads are in uploads/, and attached photos may be shown to you directly. Do not paste large files into the chat.`;
+
+const SUB_SYSTEM = `You are the sub-agent of Botifyx's Agent 1. You receive one task from the main agent and work in the same workspace with your tools. Think it through, run checks efficiently, and finish with a plain-text report: what you did, the commands you ran, what the results were, and a clear pass/fail or answer. You cannot talk to users. Be factual and never claim something worked unless command output showed it.`;
+
+const REVIEW_SYSTEM = `You supervise a sub-agent that works inside a user's workspace. Decide whether one shell command is acceptable. Approve normal development and verification work: reading files, git clone/fetch/log/diff/status, running tests and builds, installing packages the task needs, small scripts in the workspace. Deny anything destructive or unrelated: deleting outside the task's files, sudo/system changes, reading or printing environment secrets or tokens, piping unknown downloads into a shell, scanning networks, or anything not needed for the task. Reply with exactly "APPROVE" or "DENY: <short reason>".`;
+
+// ---------- runs ----------
+const runs = new Map();
+const userRuns = new Map();
+let runSeq = 0;
+
+class Run {
+  constructor(id, userId, convId) {
+    Object.assign(this, { id, userId, convId, events: [], subs: new Set(), done: false, blocks: [], approvals: new Map(), tasks: new Map(), pending: new Map(), timer: null, seq: 0 });
+    this.ac = new AbortController(); this.planProposed = false;
+  }
+  emit(ev) {
+    ev.i = this.events.length; this.events.push(ev);
+    const data = `id: ${ev.i}\ndata: ${JSON.stringify(ev)}\n\n`;
+    for (const r of this.subs) { try { r.write(data); } catch (_) {} }
+  }
+  text(delta) {
+    const l = this.blocks[this.blocks.length - 1];
+    if (l && l.type === 'text') l.text += delta; else this.blocks.push({ type: 'text', text: delta });
+    this.emit({ type: 'text', delta });
+  }
+  patch(id, patch) { const b = this.find(id); if (b) Object.assign(b, patch); this.emit({ type: 'block_patch', id, patch }); }
+  status(text) { this.emit({ type: 'status', text }); }
+  addBlock(b) { this.blocks.push(b); this.emit({ type: 'block', block: b }); }
+  find(id) { return this.blocks.find((b) => b.id === id); }
+  output(id, chunk) {
+    const b = this.find(id); if (!b) return;
+    if (b.output.length < 30000) b.output += chunk;
+    this.pending.set(id, (this.pending.get(id) || '') + chunk);
+    if (!this.timer) this.timer = setTimeout(() => this.flush(), 120);
+  }
+  flush() {
+    this.timer = null;
+    for (const [id, chunk] of this.pending) { const b = this.find(id); if (b && b._sent < 60000) { b._sent += chunk.length; this.emit({ type: 'output', id, chunk }); } }
+    this.pending.clear();
+  }
+  end(id, patch) { this.flush(); const b = this.find(id); if (b) Object.assign(b, patch); this.emit({ type: 'block_end', id, patch }); }
+  nextId() { this.seq += 1; return 't' + this.seq; }
+  askApproval(id, command) {
+    return new Promise((resolve) => {
+      const t = setTimeout(() => this.decide(id, false), 15 * 60000);
+      this.approvals.set(id, (ok) => { clearTimeout(t); resolve(ok); });
+      this.emit({ type: 'approval', id, command });
+    });
+  }
+  decide(id, ok) {
+    const f = this.approvals.get(id);
+    if (!f) return false;
+    this.approvals.delete(id); f(!!ok);
+    this.emit({ type: 'approval_done', id, allow: !!ok });
+    return true;
+  }
+  stop() { this.ac.abort(); for (const id of [...this.approvals.keys()]) this.decide(id, false); }
+  finish() {
+    this.flush(); this.done = true; this.emit({ type: 'done' });
+    for (const r of this.subs) { try { r.end(); } catch (_) {} }
+    this.subs.clear();
+    if (userRuns.get(this.userId) === this) userRuns.delete(this.userId);
+    setTimeout(() => runs.delete(this.id), 10 * 60000).unref();
+  }
+}
+
+function startRun(user, convId, message, attachments, approved) {
+  const run = new Run('r' + (++runSeq).toString(36) + Math.random().toString(36).slice(2, 8), user.id, convId);
+  runs.set(run.id, run); userRuns.set(user.id, run);
+  const eng = db.prepare('SELECT engine FROM conversations WHERE id=?').get(convId);
+  const exec = eng && eng.engine === 'antigravity' ? require('./antigravity').execute : executeRun;
+  Promise.resolve(exec(run, user, message, attachments, !!approved)).catch((e) => { console.error('run crashed', e); try { finalizeRun(run); } catch (_) {} });
+  return run;
+}
+
+// ---------- the run ----------
+function config() {
+  const g = getSecretSetting('gemini_key'), q = getSecretSetting('groq_key');
+  const mp = getSetting('main_provider') || 'gemini', sp = getSetting('sub_provider') || 'groq';
+  return { mainProvider: mp, mainModel: getSetting('main_model'), mainKey: mp === 'groq' ? q : g, subProvider: sp, subModel: getSetting('sub_model'), subKey: sp === 'groq' ? q : g };
+}
+
+function fileTools(paths) {
+  return {
+    read(a) {
+      try {
+        const full = resolveInside(paths.files, a.path); const st = fs.statSync(full);
+        if (st.isDirectory()) return { error: 'That is a folder. Use list_dir.' };
+        if (st.size > 2000000) return { error: 'File is larger than 2 MB. Use run_command with head, tail or grep.' };
+        const buf = fs.readFileSync(full);
+        if (buf.includes(0)) return { error: 'Binary file.' };
+        const text = buf.toString('utf8'), off = Math.max(0, Number(a.offset) || 0), part = text.slice(off, off + 60000);
+        return off + 60000 < text.length ? { content: part, truncated: true, next_offset: off + 60000, total_chars: text.length } : { content: part };
+      } catch (e) { return { error: e.message }; }
+    },
+    write(a) {
+      try {
+        const full = resolveInside(paths.files, a.path); const data = String(a.content == null ? '' : a.content);
+        if (Buffer.byteLength(data) > 2000000) return { error: 'Content is larger than 2 MB.' };
+        fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, data);
+        return { ok: true, bytes: Buffer.byteLength(data) };
+      } catch (e) { return { error: e.message }; }
+    },
+    list(a) {
+      try {
+        const full = resolveInside(paths.files, a.path);
+        if (!fs.statSync(full).isDirectory()) return { error: 'Not a folder.' };
+        return { entries: listDir(full).slice(0, 300).map((e) => `${e.type === 'dir' ? 'dir ' : 'file'} ${e.name}${e.type === 'file' ? ' (' + e.size + ' bytes)' : ''}`) };
+      } catch (e) { return { error: e.message }; }
+    }
+  };
+}
+
+const READONLY_BIN = new Set(['ls', 'cat', 'pwd', 'echo', 'head', 'tail', 'wc', 'which', 'whoami', 'uname', 'date', 'df', 'du', 'find', 'grep', 'tree', 'file', 'stat']);
+function isReadOnly(cmd) {
+  const c = String(cmd).trim();
+  if (!c || /[;&|<>`$()\n]/.test(c)) return false;
+  const t = c.split(/\s+/);
+  if (READONLY_BIN.has(t[0])) return !(t[0] === 'find' && /-exec|-delete|-ok/.test(c));
+  if (t[0] === 'git') return ['status', 'log', 'diff', 'show', 'branch'].includes(t[1]);
+  if (/^(python3?|node|npm|pip3?)$/.test(t[0])) return t.length === 2 && /^(-v|-V|--version)$/.test(t[1]);
+  return false;
+}
+const WORK = new Set(['run_command', 'write_file', 'send_file', 'delegate_task']);
+const PLAN_BLOCK = 'Blocked: the user has not approved a plan yet. Write a short plan in the chat, call await_confirmation, then stop and wait for the user to reply start.';
+const safe = (s) => String(s).replace(/[^\w.\- ]/g, '_').slice(0, 60);
+
+function rowText(r) {
+  let blocks = []; try { blocks = JSON.parse(r.blocks || '[]'); } catch (_) {}
+  let t = r.text || '';
+  if (r.role === 'user') { const at = blocks.filter((b) => b.type === 'attachment'); if (at.length) t += `\n[Attached: ${at.map((a) => a.path).join(', ')}]`; }
+  return t.trim().slice(0, 8000);
+}
+
+async function executeRun(run, user, message, attachments, approved) {
+  const c = config();
+  const paths = userPaths(user.id);
+  const sig = run.ac.signal;
+  const yolo = () => { const r = db.prepare('SELECT yolo FROM users WHERE id=?').get(user.id); return !r || !!r.yolo; };
+  const planOk = () => { const r = db.prepare('SELECT plan_state FROM conversations WHERE id=?').get(run.convId); return !!r && r.plan_state === 'approved'; };
+  const ft = fileTools(paths);
+  try {
+    if (!c.mainKey || !c.mainModel) throw Object.assign(new Error('Agent 1 is not set up yet. The admin needs to add the API key and choose a model for the main agent.'), { friendly: true });
+
+    const last = db.prepare('SELECT MAX(id) AS id FROM messages WHERE conv_id=? AND role=\'user\'').get(run.convId).id;
+    const rows = db.prepare('SELECT role,text,blocks FROM messages WHERE conv_id=? AND id<? ORDER BY id DESC LIMIT 40').all(run.convId, last).reverse();
+    const hist = rows.map((r) => ({ role: r.role === 'user' ? 'user' : 'assistant', text: rowText(r) })).filter((h) => h.text);
+    while (hist.length && hist[0].role !== 'user') hist.shift();
+    const note = attachments.length ? `\n[Attached files saved in your workspace: ${attachments.map((a) => a.path).join(', ')}]` : '';
+    const userText = (message || '(see attachments)') + (approved ? '\n[The user approved your plan. Begin now.]' : '') + note;
+
+    const subReady = !!(c.subKey && c.subModel);
+    const startTask = (task) => {
+      const id = 'task' + (run.tasks.size + 1);
+      const p = runSubAgent({ task, paths, c, yolo, signal: sig, review: (cmd) => reviewCommand(c, task, cmd, sig) })
+        .catch((e) => { if (e.name === 'AbortError') throw e; return 'Sub-agent failed: ' + e.message; });
+      p.catch(() => {});
+      run.tasks.set(id, p);
+      return { id, p };
+    };
+
+    const tools = {
+      async await_confirmation() {
+        db.prepare("UPDATE conversations SET plan_state='pending' WHERE id=?").run(run.convId);
+        run.planProposed = true;
+        return { ok: true, status: 'waiting_for_user_reply' };
+      },
+      async run_command(a) {
+        const command = String(a.command || '').trim();
+        if (!command) return { error: 'command is required' };
+        const id = run.nextId();
+        run.addBlock({ type: 'command', id, command, output: '', status: 'running', _sent: 0 });
+        if (!yolo() && !(await run.askApproval(id, command))) {
+          run.end(id, { status: 'denied' });
+          return { error: 'The user did not approve this command. Do not retry it; ask what they would like instead.' };
+        }
+        const r = await runCommand({ command, cwd: paths.files, home: paths.home, timeoutMs: num(a.timeout_seconds, 1, 600, 120) * 1000, signal: sig, onData: (s) => run.output(id, s) });
+        if (r.aborted) { run.end(id, { status: 'stopped' }); throw abortErr(); }
+        run.end(id, { status: 'done', exitCode: r.exitCode, timedOut: r.timedOut });
+        run.fails = r.exitCode === 0 ? 0 : (run.fails || 0) + 1;
+        const res = { exit_code: r.exitCode, timed_out: r.timedOut, output: clip(r.output, 12000) };
+        if (run.fails >= 3) res.hint = 'Three commands in a row failed. Step back, work out why, and if you have no other way forward, stop and tell the user what failed and what you tried.';
+        return res;
+      },
+      async read_file(a) { const id = run.nextId(); const r = ft.read(a); run.addBlock({ type: 'note', id, label: 'Read ' + a.path, status: 'done' }); return r; },
+      async write_file(a) { const id = run.nextId(); const r = ft.write(a); run.addBlock({ type: 'note', id, label: (r.error ? 'Could not write ' : 'Wrote ') + a.path, status: 'done' }); return r; },
+      async list_dir(a) { const id = run.nextId(); const r = ft.list(a); run.addBlock({ type: 'note', id, label: 'Listed ' + (a.path || 'workspace'), status: 'done' }); return r; },
+      async send_file(a) {
+        try {
+          const list = (Array.isArray(a.paths) ? a.paths : [a.paths]).map(String).filter(Boolean);
+          if (!list.length) return { error: 'paths is required' };
+          const fulls = list.map((p) => resolveInside(paths.files, p));
+          for (const f of fulls) if (!fs.existsSync(f)) return { error: 'Not found: ' + path.relative(paths.files, f) };
+          let rel;
+          if (fulls.length === 1 && fs.statSync(fulls[0]).isFile() && !a.zip_name) rel = path.relative(paths.files, fulls[0]);
+          else {
+            const base = safe(a.zip_name || (fulls.length === 1 ? path.basename(fulls[0]) : 'files')) || 'files';
+            const name = `${base}-${Date.now().toString(36)}.zip`;
+            const tmp = path.join(paths.root, 'tmp'); const outDir = path.join(paths.files, 'outputs');
+            fs.mkdirSync(tmp, { recursive: true }); fs.mkdirSync(outDir, { recursive: true });
+            await zipTo(paths.files, fulls.map((f) => path.relative(paths.files, f) || '.'), path.join(tmp, name));
+            fs.renameSync(path.join(tmp, name), path.join(outDir, name)); rel = 'outputs/' + name;
+          }
+          const st = fs.statSync(path.join(paths.files, rel));
+          run.addBlock({ type: 'file', id: run.nextId(), name: path.basename(rel), path: rel, size: st.size });
+          return { ok: true, sent: path.basename(rel) };
+        } catch (e) { return { error: e.message }; }
+      },
+      async delegate_task(a) {
+        if (!subReady) return { error: 'No sub-agent is configured. Verify the work yourself with commands.' };
+        const task = String(a.task || '').trim(); if (!task) return { error: 'task is required' };
+        if (run.tasks.size >= 6) return { error: 'Too many sub-agent tasks in this run.' };
+        const { id, p } = startTask(task);
+        if (a.background) return { task_id: id, status: 'running' };
+        return { report: await p };
+      },
+      async collect_report(a) { const p = run.tasks.get(String(a.task_id)); return p ? { report: await p } : { error: 'Unknown task_id' }; }
+    };
+
+    const execTool = async (name, args) => {
+      if (!tools[name]) return { error: 'Unknown tool ' + name };
+      if (WORK.has(name) && !planOk() && !(name === 'run_command' && isReadOnly(args.command))) return { error: PLAN_BLOCK };
+      try { return await tools[name](args || {}); } catch (e) { if (e.name === 'AbortError') throw e; return { error: e.message }; }
+    };
+
+    if (c.mainProvider === 'groq') {
+      const msgs = [{ role: 'system', content: MAIN_SYSTEM() }, ...hist.map((h) => ({ role: h.role, content: h.text })), { role: 'user', content: userText + (attachments.some((a) => /\.(png|jpe?g|webp|gif)$/i.test(a.path)) ? '\n(Image attachments are saved as files; you cannot view them directly.)' : '') }];
+      for (let step = 0; step < MAIN_STEPS; step++) {
+        if (sig.aborted) throw abortErr();
+        const { content, calls } = await withRetry(() => groqStream({ key: c.mainKey, model: c.mainModel, messages: msgs, tools: OAI_MAIN_TOOLS, signal: sig, onText: (d) => run.text(d) }), sig, (w) => run.status('Rate limit reached. Retrying in ' + w + 's...'));
+        msgs.push({ role: 'assistant', content: content || '', tool_calls: calls.length ? calls : undefined });
+        if (!calls.length) break;
+        for (const tc of calls) {
+          let a = {}; try { a = JSON.parse(tc.function.arguments || '{}'); } catch (_) {}
+          msgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(await execTool(tc.function.name, a)).slice(0, 14000) });
+        }
+        if (run.planProposed) break;
+        if (step === MAIN_STEPS - 1) run.text('\n\nI reached my step limit for one request. Tell me to continue and I will pick up from here.');
+      }
+    } else {
+      const contents = hist.map((h) => ({ role: h.role === 'user' ? 'user' : 'model', parts: [{ text: h.text }] }));
+      const parts = [{ text: userText }];
+      for (const a of attachments) {
+        const mime = IMAGE_MIME[path.extname(a.path).toLowerCase()];
+        try { const full = resolveInside(paths.files, a.path); if (mime && fs.statSync(full).size <= 6000000) parts.push({ inlineData: { mimeType: mime, data: fs.readFileSync(full).toString('base64') } }); } catch (_) {}
+      }
+      contents.push({ role: 'user', parts });
+      for (let step = 0; step < MAIN_STEPS; step++) {
+        if (sig.aborted) throw abortErr();
+        const { parts: out, finish } = await withRetry(() => geminiStream({ key: c.mainKey, model: c.mainModel, system: MAIN_SYSTEM(), contents, tools: MAIN_TOOLS, signal: sig, onText: (d) => run.text(d) }), sig, (w) => run.status('Rate limit reached. Retrying in ' + w + 's...'));
+        const calls = out.filter((p) => p.functionCall);
+        if (!out.length && finish && finish !== 'STOP') throw new Error('The model returned no answer (' + finish + ').');
+        if (out.length) contents.push({ role: 'model', parts: out });
+        if (!calls.length) break;
+        const responses = [];
+        for (const p of calls) responses.push({ functionResponse: { name: p.functionCall.name, response: await execTool(p.functionCall.name, p.functionCall.args) } });
+        contents.push({ role: 'user', parts: responses });
+        if (run.planProposed) break;
+        if (step === MAIN_STEPS - 1) run.text('\n\nI reached my step limit for one request. Tell me to continue and I will pick up from here.');
+      }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError' || sig.aborted) { run.stopped = true; run.emit({ type: 'stopped' }); }
+    else {
+      console.error('agent error:', e.message);
+      const msg = e.friendly ? e.message : 'Something went wrong while talking to the model: ' + String(e.message).slice(0, 240);
+      run.blocks.push({ type: 'error', message: msg }); run.emit({ type: 'error', message: msg });
+    }
+  } finally {
+    finalizeRun(run);
+  }
+}
+
+function finalizeRun(run) {
+  if (run.done) return;
+    run.ac.abort();
+    for (const b of run.blocks) { if (b.status === 'running') b.status = 'stopped'; delete b._sent; }
+    if (run.blocks.length) {
+      const text = run.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+      db.prepare('INSERT INTO messages(conv_id,role,text,blocks,created) VALUES(?,?,?,?,?)').run(run.convId, 'assistant', text, JSON.stringify(run.blocks), now());
+      db.prepare('UPDATE conversations SET updated=? WHERE id=?').run(now(), run.convId);
+    }
+    run.finish();
+}
+
+
+// ---------- sub-agent ----------
+async function reviewCommand(c, task, command, signal) {
+  try {
+    const prompt = `Task given to the sub-agent:\n${task}\n\nCommand it wants to run:\n${command}`;
+    const t = c.mainProvider === 'groq'
+      ? ((await groqChat({ key: c.mainKey, model: c.mainModel, messages: [{ role: 'system', content: REVIEW_SYSTEM }, { role: 'user', content: prompt }], signal })).content || '')
+      : await geminiOnce({ key: c.mainKey, model: c.mainModel, system: REVIEW_SYSTEM, prompt, signal });
+    return { ok: /^\s*APPROVE/i.test(t), reason: t.replace(/^\s*(APPROVE|DENY)\s*:?\s*/i, '').slice(0, 300) };
+  } catch (e) { if (e.name === 'AbortError') throw e; return { ok: false, reason: 'reviewer unavailable' }; }
+}
+
+async function runSubAgent({ task, paths, c, yolo, signal, review }) {
+  const ft = fileTools(paths);
+  const exec = async (name, a) => {
+    if (name === 'run_command') {
+      const command = String(a.command || '').trim();
+      const v = !command ? { ok: false, reason: 'empty command' } : yolo() ? { ok: true } : await review(command);
+      if (!v.ok) return { error: 'Command not approved by the main agent: ' + (v.reason || 'denied') };
+      const r = await runCommand({ command, cwd: paths.files, home: paths.home, timeoutMs: num(a.timeout_seconds, 1, 300, 90) * 1000, signal });
+      if (r.aborted) throw abortErr();
+      return { exit_code: r.exitCode, timed_out: r.timedOut, output: clip(r.output, 8000) };
+    }
+    if (name === 'read_file') return ft.read(a);
+    if (name === 'write_file') return ft.write(a);
+    if (name === 'list_dir') return ft.list(a);
+    return { error: 'Unknown tool' };
+  };
+
+  if (c.subProvider === 'gemini') {
+    const contents = [{ role: 'user', parts: [{ text: task }] }];
+    for (let i = 0; i < SUB_STEPS; i++) {
+      const { parts } = await withRetry(() => geminiStream({ key: c.subKey, model: c.subModel, system: SUB_SYSTEM, contents, tools: SUB_DECLS, signal, onText: () => {} }), signal);
+      if (!parts.length) return '(empty report)';
+      contents.push({ role: 'model', parts });
+      const calls = parts.filter((p) => p.functionCall);
+      if (!calls.length) return parts.map((p) => p.text || '').join('').trim() || '(empty report)';
+      const rs = [];
+      for (const p of calls) rs.push({ functionResponse: { name: p.functionCall.name, response: await exec(p.functionCall.name, p.functionCall.args || {}) } });
+      contents.push({ role: 'user', parts: rs });
+    }
+    return 'Step limit reached. Partial work only; check the workspace.';
+  }
+
+  const messages = [{ role: 'system', content: SUB_SYSTEM }, { role: 'user', content: task }];
+  for (let i = 0; i < SUB_STEPS; i++) {
+    const msg = await withRetry(() => groqChat({ key: c.subKey, model: c.subModel, messages, tools: SUB_TOOLS, signal }), signal);
+    messages.push({ role: 'assistant', content: msg.content || '', tool_calls: msg.tool_calls });
+    if (!msg.tool_calls || !msg.tool_calls.length) return msg.content || '(empty report)';
+    for (const tc of msg.tool_calls) {
+      let a = {}; try { a = JSON.parse(tc.function.arguments || '{}'); } catch (_) {}
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(await exec(tc.function.name, a)).slice(0, 14000) });
+    }
+  }
+  return 'Step limit reached. Partial work only; check the workspace.';
+}
+
+module.exports = { runs, userRuns, startRun, finalizeRun };
