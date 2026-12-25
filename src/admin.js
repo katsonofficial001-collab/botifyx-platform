@@ -5,7 +5,7 @@ const { hashPassword, verifyPassword, adminToken, requireAdmin, setCookie, limit
 const last4 = (k) => (k ? '…' + k.slice(-4) : null);
 
 function mount(app) {
-  app.post('/api/admin/login', limiter({ max: 6, timeMs: 600000 }), (req, res) => {
+  app.post('/api/admin/login', limiter({ max: 6, windowMs: 600000 }), (req, res) => {
     if (!verifyPassword(String((req.body && req.body.password) || ''), getSetting('admin_pass')))
       return res.status(401).json({ error: 'Wrong password.' });
     setCookie(req, res, 'bx_admin', adminToken(), 12 * 3600);

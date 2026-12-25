@@ -55,7 +55,7 @@ function view(s){
     api('/api/admin/keys',{gemini:g.value}).then(function(r){
       g.value=''; msg(keys,'Saved.'); g.placeholder=r.gemini?'Saved ('+r.gemini+')':'Gemini API key';
     }).catch(function(e){msg(keys,e.message,true)});
-  }})]));
+  }}})]));
   root.appendChild(keys);
 
   // Antigravity
